@@ -23,7 +23,7 @@ Sistema automatizado de detección de agotamiento de pumps en criptomonedas de B
         └────────────────────────┴────────────────────────┘
                                   │
                                   ▼
-                  [Solo si el Bot 2 reúne ≥ 2 de 4 votos]
+                  [Solo si el Bot 2 reúne ≥ 2 de 3 votos]
                                   │
                                   ▼
                      📱 SEÑAL TELEGRAM DETALLADA
@@ -32,6 +32,11 @@ Sistema automatizado de detección de agotamiento de pumps en criptomonedas de B
 `main.py` los ejecuta en secuencia cada 5 minutos (`SCAN_INTERVAL_SECONDS`) y no repite la señal de una misma moneda durante `SIGNAL_COOLDOWN_HOURS` (6 h por defecto).
 
 > El proyecto **solo envía alertas**: no coloca órdenes en BingX.
+
+## Todas las monedas
+`WATCHLIST=ALL` (por defecto) revisa cada 5 minutos todos los perpetuos USDT (sin TradFi).
+El validador usa solo velas cerradas. `MAX_SIGNALS_PER_CYCLE` limita los avisos.
+Con un Volume en Railway, el cooldown sobrevive a los redeploys.
 
 ## 🚀 Despliegue en Railway
 
@@ -65,31 +70,27 @@ Usa Python 3.11 (ver `.python-version`).
    RSI_OVERBOUGHT=75
    MIN_VOLUME_24H_USDT=100000
    SIGNAL_COOLDOWN_HOURS=6
-   WATCHLIST=BROKU,FRAX,GATO,POWER,MONTRA,FLOAT,ZESTU
+   WATCHLIST=ALL
    ```
 3. Railway arranca `python main.py` como worker (`railway.json`; el `Procfile` queda de respaldo).
 4. En **Deployments → Logs** debe aparecer `🚀 Iniciando Comité de Bots Sosnoff para BingX` y te llegará el mensaje **ONLINE** a Telegram.
 
 ## 🧠 Cómo decide cada bot
 
-**Bot 1 — Scanner** (analiza las velas 1h de TODOS los perpetuos cripto USDT de BingX, a `REQUESTS_PER_SECOND` = 8; la watchlist solo se usa con `SCAN_ALL_MARKETS=false`):
-- En alguna de las últimas `PUMP_WINDOW_HOURS` la subida 24h fue ≥ `PUMP_THRESHOLD_PERCENT`, y el RSI(14) ≥ `RSI_OVERBOUGHT`
-- El precio no ha devuelto más de `MAX_RETRACE_PERCENT` del movimiento
-- Volumen 24h ≥ `MIN_VOLUME_24H_USDT`
+**Bot 1 — Scanner** (cada moneda de la watchlist, perpetuo `MONEDA/USDT:USDT`, velas 1h):
+- Subida de las últimas 24 velas ≥ `PUMP_THRESHOLD_PERCENT`
+- RSI(14) ≥ `RSI_OVERBOUGHT`
+- Volumen 24h ≥ `MIN_VOLUME_24H_USDT` (aprox. en USDT)
 
-**Bot 2 — Validator** (solo velas cerradas; `MIN_VOTES_REQUIRED` de 4 y última vela roja):
-1. Volumen < 50% del pico de 12 velas
-2. Mecha superior larga cerca del máximo (2 últimas velas)
-3. Precio ≥ 2 ATR sobre el VWAP (20 velas)
-4. Cierre por debajo del mínimo de la vela anterior
+**Bot 2 — Validator** (pasa con `MIN_VOTES_REQUIRED` = 2 de 3 votos):
+1. Divergencia bajista de volumen: el precio sube pero el volumen cae por debajo del 80% de su media de 20 velas
+2. Mecha superior ≥ 1.5× el cuerpo de la vela
+3. Precio a más de 2 desviaciones del VWAP (20 velas)
 
-**Bot 3 — Signal**: stop = máximo + 1 ATR (mínimo 2%); objetivos 50% del pump y VWAP; añade funding y régimen de volatilidad de BTC (informativos).
-
-## 🧪 Backtest
-```bash
-python backtest.py --days 30          # reglas nuevas
-python backtest.py --days 30 --old    # reglas v1.0, para comparar
-```
+**Bot 3 — Signal** arma el short sugerido:
+- Stop de referencia: máximo 24h + 2%
+- Target 1: VWAP · Target 2: retroceso del 50% del pump
+- Tamaño: arriesga `RISK_PER_TRADE_PERCENT` del capital hasta ese stop, limitado por `MAX_LEVERAGE`
 
 ## ⚙️ Parámetros
 
@@ -106,7 +107,7 @@ python backtest.py --days 30 --old    # reglas v1.0, para comparar
 | `SIGNAL_COOLDOWN_HOURS` | `6` | Horas mínimas entre señales de la misma moneda |
 | `WATCHLIST` | `BROKU,FRAX,GATO,POWER,MONTRA,FLOAT,ZESTU` | Monedas a vigilar (sin `/USDT`) |
 
-Ajustes avanzados en `config.py`: temporalidad (`1h`), velas de lookback (48), `SCAN_INTERVAL_SECONDS` (300), `MIN_WICK_RATIO` (1.5), `VOLUME_DIVERGENCE_LOOKBACK` (5) y `VOLUME_FADE_RATIO` (0.5), `MIN_ATR_EXTENSION` (2.0). Opciones nuevas en `.env.example`.
+Ajustes avanzados en `config.py`: temporalidad (`1h`), velas de lookback (48), `SCAN_INTERVAL_SECONDS` (300), `MIN_WICK_RATIO` (1.5), `VOLUME_DIVERGENCE_LOOKBACK` (5) y `MIN_VOTES_REQUIRED` (2).
 
 ## 📁 Estructura
 
@@ -124,7 +125,6 @@ sosnoff-bots-bingx/
 ├── bot_scanner.py
 ├── bot_validator.py
 ├── bot_signal.py
-├── backtest.py
 └── main.py
 ```
 

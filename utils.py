@@ -2,10 +2,6 @@
 Funciones compartidas entre los 3 bots.
 Incluye conexión a BingX, cálculo de indicadores y envío a Telegram.
 """
-import math
-import re
-import threading
-import time
 import ccxt
 import pandas as pd
 import ta
@@ -44,20 +40,6 @@ def get_exchange() -> ccxt.bingx:
     return _exchange
 
 
-_pace_lock = threading.Lock()
-_next_slot = 0.0
-
-
-def _wait_turn():
-    """Reparte las peticiones entre hilos sin superar REQUESTS_PER_SECOND."""
-    global _next_slot
-    with _pace_lock:
-        now = time.monotonic()
-        slot = max(now, _next_slot)
-        _next_slot = slot + 1 / config.REQUESTS_PER_SECOND
-    time.sleep(slot - now)
-
-
 def fetch_ohlcv(symbol: str, timeframe: str = "1h", limit: int = 48) -> Optional[pd.DataFrame]:
     """
     Obtiene velas OHLCV de BingX y las convierte a DataFrame.
@@ -65,7 +47,6 @@ def fetch_ohlcv(symbol: str, timeframe: str = "1h", limit: int = 48) -> Optional
     """
     try:
         exchange = get_exchange()
-        _wait_turn()
         ohlcv = exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
@@ -81,6 +62,42 @@ def format_symbol(coin: str) -> str:
 
 
 # ═══════════════════════════════════════════════════════
+# UNIVERSO DE MONEDAS
+def list_coins() -> List[str]:
+    """
+    Monedas a analizar. Con WATCHLIST=ALL usa UNA consulta de tickers de todos los perpetuos
+    y deja solo las que ya apuntan a pump y tienen volumen suficiente.
+    """
+    if config.WATCHLIST != ["ALL"]:
+        return config.WATCHLIST
+    exchange = get_exchange()
+    markets = exchange.load_markets(True)          # recarga: incluye monedas nuevas
+    tickers = exchange.fetch_tickers()
+    found, total, with_data = [], 0, 0
+    for symbol, t in tickers.items():
+        m = markets.get(symbol)
+        if (not m or not m.get('swap') or m.get('quote') != 'USDT' or m.get('settle') != 'USDT'
+                or m.get('active') is False or str(m.get('id', '')).startswith('NC')):  # NC = TradFi
+            continue
+        total += 1
+        pct = t.get('percentage')
+        if pct is None:
+            raw = str((t.get('info') or {}).get('priceChangePercent', '')).rstrip('%')
+            pct = float(raw) if raw else None
+        if pct is None:
+            continue
+        with_data += 1
+        volume = t.get('quoteVolume')
+        # Margen del 20%: el filtro exacto lo hace después el scanner con las velas
+        if pct >= config.PUMP_THRESHOLD_PERCENT * 0.8 and (
+                volume is None or volume >= config.MIN_VOLUME_24H_USDT):
+            found.append((pct, m['base']))
+    if not with_data:
+        raise RuntimeError("BingX no devolvió la variación 24h de ningún perpetuo")
+    logger.info(f"Universo: {total} perpetuos USDT, {len(found)} para analizar")
+    return [coin for _, coin in sorted(found, reverse=True)]
+
+
 # INDICADORES TÉCNICOS
 # ═══════════════════════════════════════════════════════
 def calculate_rsi(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -112,7 +129,7 @@ def detect_long_upper_wick(df: pd.DataFrame, min_ratio: float = 1.5) -> bool:
     upper_wick = last['high'] - max(last['close'], last['open'])
 
     if body == 0:
-        return False
+        return upper_wick > 0
 
     ratio = upper_wick / body
     return ratio >= min_ratio
@@ -178,13 +195,11 @@ def send_telegram_message(message: str) -> bool:
 # ═══════════════════════════════════════════════════════
 # CÁLCULO DE TAMAÑO DE POSICIÓN (Sosnoff)
 # ═══════════════════════════════════════════════════════
-def calculate_position_size(entry_price: float, stop_price: float,
-                            volume_24h: Optional[float] = None) -> Dict:
+def calculate_position_size(entry_price: float, stop_price: float) -> Dict:
     """
     Calcula tamaño de posición basado en riesgo fijo (1-2% del capital).
     Filosofía Sosnoff: el tamaño es tu única protección.
-    El nocional nunca supera MAX_LEVERAGE x capital ni MAX_NOTIONAL_VOL_PCT % del volumen 24h
-    (si no hay liquidez para entrar y salir, el tamaño se recorta).
+    El nocional nunca supera MAX_LEVERAGE x capital.
     """
     capital = config.TOTAL_CAPITAL_USDT
     risk_amount = capital * (config.RISK_PER_TRADE_PERCENT / 100)
@@ -202,10 +217,8 @@ def calculate_position_size(entry_price: float, stop_price: float,
     size = risk_amount / price_risk
     notional = size * entry_price
 
-    # Tope de apalancamiento/liquidez: si el riesgo fijo pide más nocional, se recorta el tamaño
+    # Tope de apalancamiento: si el riesgo fijo pide más nocional, se recorta el tamaño
     max_notional = capital * config.MAX_LEVERAGE
-    if volume_24h:
-        max_notional = min(max_notional, volume_24h * config.MAX_NOTIONAL_VOL_PCT / 100)
     capped = notional > max_notional
     if capped:
         notional = max_notional
@@ -218,103 +231,3 @@ def calculate_position_size(entry_price: float, stop_price: float,
         'leverage': (notional / capital) if capital > 0 else 0,
         'capped': capped,
     }
-
-
-# ═══════════════════════════════════════════════════════
-# VELAS CERRADAS, ATR Y UNIVERSO DE MERCADO
-# ═══════════════════════════════════════════════════════
-# Perpetuos de acciones, materias primas, divisas e índices de BingX (no son cripto)
-TRADFI_RE = re.compile(r"^NC(SK|CO|FX|SI)")
-
-
-def drop_open_candle(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
-    """Quita la última vela si todavía se está formando."""
-    seconds = ccxt.Exchange.parse_timeframe(timeframe)
-    now = pd.Timestamp.utcnow().tz_localize(None)
-    if df['timestamp'].iloc[-1] + pd.Timedelta(seconds=seconds) > now:
-        return df.iloc[:-1]
-    return df
-
-
-def calculate_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    """Rango verdadero medio (volatilidad en precio)."""
-    return ta.volatility.AverageTrueRange(df['high'], df['low'], df['close'], window=period).average_true_range()
-
-
-def is_crypto_perp(symbol: str) -> bool:
-    coin = symbol.split('/')[0]
-    return symbol.endswith('/USDT:USDT') and not TRADFI_RE.match(coin) and coin not in config.EXCLUDE
-
-
-def list_all_coins() -> List[str]:
-    """Todas las monedas con perpetuo USDT activo. Recarga para incluir las recién listadas."""
-    markets = get_exchange().load_markets(True)
-    return sorted(s.split('/')[0] for s, m in markets.items()
-                  if is_crypto_perp(s) and m.get('active') is not False)
-
-
-def missing_symbols(coins: List[str]) -> List[str]:
-    """Monedas de la watchlist que no tienen perpetuo en BingX."""
-    markets = get_exchange().load_markets()
-    return [c for c in coins if format_symbol(c) not in markets]
-
-
-def fetch_funding_percent(symbol: str) -> Optional[float]:
-    """Funding actual en %. Positivo: los longs pagan a los shorts."""
-    try:
-        rate = get_exchange().fetch_funding_rate(symbol).get('fundingRate')
-        return None if rate is None else float(rate) * 100
-    except Exception as e:
-        logger.warning(f"No se pudo obtener funding de {symbol}: {e}")
-        return None
-
-
-def fetch_btc_context() -> Optional[str]:
-    """
-    Régimen de volatilidad de BTC, tomado del indicador DVOL:
-    volatilidad realizada 30d / DVOL, y HV14 frente a HV30. Solo informativo.
-    """
-    try:
-        now = int(time.time() * 1000)
-        r = requests.get(
-            "https://www.deribit.com/api/v2/public/get_volatility_index_data",
-            params={'currency': 'BTC', 'resolution': '1D',
-                    'start_timestamp': now - 91 * 86_400_000, 'end_timestamp': now},
-            timeout=10)
-        r.raise_for_status()
-        closes = [row[4] for row in r.json()['result']['data']]
-        dvol = closes[-1]
-        percentile = 100 * sum(c <= dvol for c in closes[:-1]) / (len(closes) - 1)
-
-        df = drop_open_candle(fetch_ohlcv("BTC/USDT:USDT", "1d", 40), "1d")
-        returns = (df['close'] / df['close'].shift(1)).map(math.log)
-        hv14, hv30 = (returns.tail(n).std() * math.sqrt(365) * 100 for n in (14, 30))
-        ratio = hv30 / dvol * 100
-        state = ("EXPANSION" if ratio >= 95 else "IGNITION" if hv14 > hv30
-                 else "COILED" if ratio < 60 else "NORMAL")
-        return f"{state} | DVOL {dvol:.1f} (percentil 90d: {percentile:.0f}) | RV30/DVOL {ratio:.0f}%"
-    except Exception as e:
-        logger.warning(f"Sin contexto BTC: {e}")
-        return None
-
-
-# ═══════════════════════════════════════════════════════
-# COSTES Y OPEN INTEREST (v2)
-# ═══════════════════════════════════════════════════════
-def estimate_cost_pct(volume_24h_usdt: Optional[float]) -> float:
-    """Coste ida y vuelta en %: comisiones + slippage estimado según el volumen 24h."""
-    v = volume_24h_usdt or 0
-    slippage = 0.10 if v >= 10e6 else 0.25 if v >= 3e6 else 0.50 if v >= 1e6 else 1.0
-    return config.FEE_PCT + slippage
-
-
-def fetch_open_interest_value(symbol: str) -> Optional[float]:
-    """OI actual como número (en monedas si el exchange lo da, así no depende del precio)."""
-    oi = fetch_open_interest(symbol)
-    if not oi:
-        return None
-    value = oi.get('openInterestAmount') or oi.get('openInterestValue')
-    try:
-        return float(value) if value else None
-    except (TypeError, ValueError):
-        return None
